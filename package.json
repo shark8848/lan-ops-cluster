@@ -1,0 +1,20 @@
+{
+  "name": "lan-ops-cluster",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "IKC LAN Operations MCP 集群监管台：统一配置、管理、监控 5 个 MCP 站点",
+  "engines": {
+    "node": ">=24.20"
+  },
+  "scripts": {
+    "start": "node server/index.ts",
+    "dev": "node --watch server/index.ts",
+    "test": "node --test tests/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "24.13.5",
+    "typescript": "7.0.2"
+  }
+}
