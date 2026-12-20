@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 内网控制台通常走 HTTP 或自签 HTTPS；此应用仅作为私有运维客户端的 WebView 壳。 -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

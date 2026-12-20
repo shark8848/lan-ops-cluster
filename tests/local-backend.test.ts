@@ -1,0 +1,391 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { startFakeMcpServer } from "./fake-mcp.ts";
+import { startFakeOpenAi } from "./fake-openai.ts";
+
+const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+// 本机内核是浏览器经典脚本（无 ESM export），测试时在全局作用域执行并读取挂载对象。
+const backendCode = fs.readFileSync(
+  path.join(PROJECT_ROOT, "public/mobile/local-backend.js"),
+  "utf8"
+);
+(0, eval)(backendCode);
+const backendFactory = (globalThis as any).LanOpsLocalBackend as {
+  create: (options: any) => any;
+  siteToolPrefix: (siteId: string) => string;
+};
+
+function createStorage() {
+  const map = new Map<string, string>();
+  return {
+    map,
+    getItem: (key: string) => (map.has(key) ? map.get(key)! : null),
+    setItem: (key: string, value: string) => void map.set(key, value),
+    removeItem: (key: string) => void map.delete(key),
+  };
+}
+
+function createCryptoAdapter() {
+  return {
+    seal: (value: string) => `enc:${Buffer.from(value, "utf8").toString("base64")}`,
+    unseal: (cipher: string) => {
+      if (!cipher.startsWith("enc:")) throw new Error("bad cipher");
+      return Buffer.from(cipher.slice(4), "base64").toString("utf8");
+    },
+  };
+}
+
+function createNetAdapter() {
+  return {
+    async request(opts: {
+      url: string;
+      method?: string;
+      headers?: Record<string, string>;
+      body?: string | null;
+      timeoutMs?: number;
+    }) {
+      const response = await fetch(opts.url, {
+        method: opts.method || "GET",
+        headers: opts.headers || {},
+        body: opts.body ?? undefined,
+        signal: AbortSignal.timeout(opts.timeoutMs || 15000),
+      });
+      const text = await response.text();
+      const headers: Record<string, string> = {};
+      response.headers.forEach((value, key) => {
+        headers[key.toLowerCase()] = value;
+      });
+      return { status: response.status, headers, body: text };
+    },
+    async *stream(opts: {
+      url: string;
+      method?: string;
+      headers?: Record<string, string>;
+      body?: string | null;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    }) {
+      const timeout = AbortSignal.timeout(opts.timeoutMs || 120000);
+      const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+      const response = await fetch(opts.url, {
+        method: opts.method || "POST",
+        headers: opts.headers || {},
+        body: opts.body ?? undefined,
+        signal,
+      });
+      if (!response.ok || !response.body) {
+        const text = await response.text().catch(() => "");
+        throw new Error(`模型流式请求失败 HTTP ${response.status}：${text.slice(0, 200)}`);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) yield decoder.decode(value, { stream: true });
+      }
+    },
+  };
+}
+
+async function call(backend: any, method: string, url: string, body?: unknown) {
+  return await backend.handle(method, url, body);
+}
+
+async function collectStream(backend: any, method: string, url: string, body?: unknown, signal?: AbortSignal) {
+  const generator = await backend.handleStream(method, url, body, signal);
+  const chunks: string[] = [];
+  for await (const chunk of generator) chunks.push(chunk);
+  return chunks.join("");
+}
+
+function parseFrames(sse: string): Array<Record<string, any>> {
+  return sse
+    .split("\n\n")
+    .map((block) =>
+      block
+        .split("\n")
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trimStart())
+        .join("\n")
+    )
+    .filter(Boolean)
+    .map((data) => JSON.parse(data));
+}
+
+test("本机独立内核：MCP 巡检、任务、文件、命令、批量、审计与 DeepAgent", async () => {
+  const fake31 = await startFakeMcpServer({
+    token: "local-token-31",
+    version: "1.31.0-local-b",
+    workspace: "/local/31",
+  });
+  const fake66 = await startFakeMcpServer({
+    token: "local-token-66",
+    version: "1.31.0-local-a",
+    workspace: "/local/66",
+  });
+  const fakeOpenAi = await startFakeOpenAi({ apiKey: "sk-local-model" });
+  const storage = createStorage();
+  const backend = backendFactory.create({
+    storage,
+    crypto: createCryptoAdapter(),
+    net: createNetAdapter(),
+  });
+  try {
+    assert.equal(backendFactory.siteToolPrefix("66"), "lanops_66");
+    const initial = await call(backend, "GET", "/api/deepagent");
+    assert.equal(initial.status, 200);
+    assert.equal(initial.body.data.config.model.hasApiKey, false);
+
+    const configured = await call(backend, "PUT", "/api/config", {
+      settings: { monitorIntervalMs: 60000, statusTimeoutMs: 5000 },
+      sites: [
+        { id: "19", enabled: false },
+        { id: "147", enabled: false },
+        {
+          id: "31",
+          endpoint: fake31.url,
+          workspace: "/local/31",
+          timeoutMs: 5000,
+          token: "local-token-31",
+          enabled: true,
+        },
+        { id: "37", enabled: false },
+        {
+          id: "66",
+          endpoint: fake66.url,
+          workspace: "/local/66",
+          timeoutMs: 5000,
+          token: "local-token-66",
+          enabled: true,
+        },
+      ],
+    });
+    assert.equal(configured.status, 200);
+    const storedCluster = storage.getItem("lanops.cluster.v1") || "";
+    assert.equal(storedCluster.includes("local-token-66"), false);
+    assert.equal(storedCluster.includes("local-token-31"), false);
+    assert.match(storedCluster, /enc:/);
+
+    const refreshed = await call(backend, "POST", "/api/refresh", {});
+    assert.equal(refreshed.status, 200);
+    const snap = refreshed.body.data;
+    assert.equal(snap.cluster.enabled, 2);
+    assert.equal(snap.cluster.online, 2);
+    assert.equal(snap.cluster.activeJobs, 4);
+    assert.equal(snap.sites.find((site: any) => site.id === "66").runtime.serverInfo.version, "1.31.0-local-a");
+    const snap66 = snap.sites.find((site: any) => site.id === "66");
+    assert.equal(typeof snap66.runtime.lastCheckAt, "number");
+    assert.equal(snap66.hasToken, true);
+
+    const files = await call(backend, "GET", "/api/sites/66/files?path=.");
+    assert.equal(files.status, 200);
+    assert.equal(files.body.data.result.entries.length, 2);
+    const file = await call(backend, "GET", "/api/sites/66/file?path=README.md");
+    assert.equal(file.body.data.result.content, "hello from fake\n");
+
+    const tools = await call(backend, "GET", "/api/sites/66/tools");
+    assert.equal(tools.body.data.tools.length, 13);
+    const rawCall = await call(backend, "POST", "/api/sites/66/call", {
+      tool: "system_status",
+      arguments: {},
+    });
+    assert.equal(rawCall.body.data.result.workspace, "/local/66");
+
+    const tested = await call(backend, "POST", "/api/sites/66/test", {
+      endpoint: fake66.url,
+      token: "local-token-66",
+      timeoutMs: 3000,
+    });
+    assert.equal(tested.status, 200);
+    assert.equal(tested.body.data.serverInfo.version, "1.31.0-local-a");
+
+    const command = await call(backend, "POST", "/api/sites/66/command", {
+      command: "hostname",
+      timeoutSec: 10,
+    });
+    assert.equal(command.status, 200);
+    assert.equal(command.body.data.job.status, "succeeded");
+    assert.match(command.body.data.job.output, /fake-output:hostname/);
+
+    const clusterJobs = await call(backend, "GET", "/api/jobs");
+    assert.equal(clusterJobs.status, 200);
+    assert.equal(clusterJobs.body.data.sites.length, 2);
+    assert.ok(clusterJobs.body.data.jobs.every((job: any) => job.siteId && job.siteName));
+
+    const batch = await call(backend, "POST", "/api/batch", {
+      ids: ["31", "66"],
+      command: "hostname",
+      timeoutSec: 10,
+    });
+    assert.equal(batch.status, 201);
+    const batchId = batch.body.data.job.id;
+    assert.equal(typeof batch.body.data.job.createdAt, "number");
+    let batchJob = batch.body.data.job;
+    for (let attempt = 0; attempt < 60 && batchJob.status === "running"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const polled = await call(backend, "GET", `/api/batch/${batchId}`);
+      batchJob = polled.body.data.job;
+    }
+    assert.equal(batchJob.status, "succeeded");
+    assert.equal(batchJob.sites.length, 2);
+    assert.ok(batchJob.sites.every((site: any) => site.status === "succeeded"));
+
+    const added = await call(backend, "POST", "/api/sites", {
+      id: "lab-local",
+      name: "本机实验节点",
+      endpoint: fake66.url,
+      workspace: "/local/lab",
+      token: "local-token-66",
+      enabled: false,
+    });
+    assert.equal(added.status, 201);
+    assert.equal(added.body.data.site.id, "lab-local");
+    const deleted = await call(backend, "DELETE", "/api/sites/lab-local");
+    assert.equal(deleted.status, 200);
+    assert.equal(deleted.body.data.sites.some((site: any) => site.id === "lab-local"), false);
+
+    // ---- DeepAgent（本机内置）----
+    const savedAgent = await call(backend, "PUT", "/api/deepagent", {
+      enabled: true,
+      linkedSiteIds: ["31", "66"],
+      workMode: "approval",
+      model: {
+        model: "fake-model",
+        baseUrl: fakeOpenAi.url,
+        apiKey: "sk-local-model",
+        temperature: 0.2,
+        maxTokens: 1024,
+        extraBody: { enable_thinking: false },
+        ignoreTls: false,
+      },
+    });
+    assert.equal(savedAgent.status, 200);
+    assert.equal(savedAgent.body.data.config.model.hasApiKey, true);
+    assert.equal(savedAgent.body.data.config.linkedSiteIds.length, 2);
+    const storedAgent = storage.getItem("lanops.deepagent.v1") || "";
+    assert.equal(storedAgent.includes("sk-local-model"), false);
+    assert.equal(storedAgent.includes("enc:"), true);
+
+    const agentTest = await call(backend, "POST", "/api/deepagent/test", {});
+    assert.equal(agentTest.status, 200);
+    assert.equal(agentTest.body.data.health.ready, true);
+    assert.equal(agentTest.body.data.remote.ready, true);
+    assert.equal(fakeOpenAi.requests.at(-1)?.headers.authorization, "Bearer sk-local-model");
+    assert.equal((fakeOpenAi.requests.at(-1)?.body as any).stream, false);
+
+    const synced = await call(backend, "POST", "/api/deepagent/sync", {});
+    assert.equal(synced.status, 200);
+    assert.deepEqual(
+      [...synced.body.data.tools].sort(),
+      ["lanops_31", "lanops_31_tools", "lanops_66", "lanops_66_tools"]
+    );
+    assert.ok(synced.body.data.sites.every((site: any) => site.ok && site.toolCount === 13));
+    assert.equal(storage.getItem("lanops.sessions.v1"), null);
+
+    // 先切到 auto 验证工具调用 + 流式回答
+    await call(backend, "PUT", "/api/deepagent", { workMode: "auto" });
+    const chatSse = await collectStream(backend, "POST", "/api/deepagent/chat", {
+      message: "检查站点 66",
+      threadId: "t-local-auto",
+    });
+    const chatFrames = parseFrames(chatSse);
+    assert.ok(chatFrames.some((frame) => frame.type === "tool_start" && frame.tool === "lanops_66"));
+    assert.ok(
+      chatFrames.some(
+        (frame) => frame.type === "tool_end" && /load_average/.test(frame.output || "")
+      )
+    );
+    assert.equal(
+      chatFrames
+        .filter((frame) => frame.type === "token")
+        .map((frame) => String(frame.content))
+        .join(""),
+      "done!"
+    );
+    assert.ok(chatFrames.some((frame) => frame.type === "done" && frame.threadId === "t-local-auto"));
+    assert.ok(fake66.calls.some((item) => item.method === "tools/call"));
+    const secondModelRequest = fakeOpenAi.requests.find(
+      (item) =>
+        (item.body.messages as any[])?.some((message) => message.role === "tool")
+    );
+    assert.ok(secondModelRequest);
+    assert.equal((secondModelRequest!.body as any).model, "fake-model");
+    assert.equal((secondModelRequest!.body as any).temperature, 0.2);
+    assert.equal((secondModelRequest!.body as any).max_tokens, 1024);
+    assert.equal((secondModelRequest!.body as any).enable_thinking, false);
+
+    const sessions = await call(backend, "GET", "/api/deepagent/sessions");
+    assert.equal(sessions.status, 200);
+    assert.ok(sessions.body.data.sessions.some((item: any) => item.threadId === "t-local-auto"));
+    const sessionDetail = await call(backend, "GET", "/api/deepagent/sessions/t-local-auto");
+    assert.equal(sessionDetail.status, 200);
+    assert.ok(sessionDetail.body.data.messages.some((item: any) => item.role === "assistant" && item.content.includes("done!")));
+
+    // approval 模式：挂起 -> 用户确认 -> 执行 MCP 工具 -> 完成
+    await call(backend, "PUT", "/api/deepagent", { workMode: "approval" });
+    const approvalSse = await collectStream(backend, "POST", "/api/deepagent/chat", {
+      message: "need-approval",
+      threadId: "t-local-approval",
+    });
+    const approvalFrames = parseFrames(approvalSse);
+    assert.ok(approvalFrames.some((frame) => frame.type === "tool_approval"));
+    assert.equal(approvalFrames.some((frame) => frame.type === "done"), false);
+    const callsBeforeApprove = fake31.calls.length;
+    const approvedSse = await collectStream(backend, "POST", "/api/deepagent/approve", {
+      threadId: "t-local-approval",
+      approve: true,
+    });
+    const approvedFrames = parseFrames(approvedSse);
+    assert.ok(approvedFrames.some((frame) => frame.type === "tool_start" && frame.tool === "lanops_31"));
+    assert.ok(approvedFrames.some((frame) => frame.type === "tool_end"));
+    assert.ok(approvedFrames.some((frame) => frame.type === "done"));
+    assert.ok(fake31.calls.length > callsBeforeApprove);
+
+    const deletedSession = await call(backend, "DELETE", "/api/deepagent/sessions/t-local-auto");
+    assert.equal(deletedSession.body.data.deleted, true);
+
+    // SSE 快照
+    const controller = new AbortController();
+    const generator = await backend.handleStream("GET", "/api/sse", null, controller.signal);
+    const first = await generator.next();
+    controller.abort();
+    assert.match(first.value, /event: snapshot/);
+    assert.match(first.value, /"online":2/);
+    await generator.return?.();
+
+    const audit = await call(backend, "GET", "/api/audit?limit=200");
+    const actions = (audit.body.data.entries as Array<Record<string, unknown>>).map((entry) => entry.action);
+    assert.ok(actions.includes("site.command"));
+    assert.ok(actions.includes("batch.start"));
+    assert.ok(actions.includes("deepagent.sync"));
+    assert.ok(actions.includes("deepagent.chat"));
+    assert.ok(actions.includes("deepagent.approve"));
+    assert.ok(actions.includes("agent.mcp_tool"));
+    const auditText = JSON.stringify(audit.body.data.entries);
+    assert.equal(auditText.includes("local-token-66"), false);
+    assert.equal(auditText.includes("sk-local-model"), false);
+  } finally {
+    backend.stop?.();
+    await fake31.close();
+    await fake66.close();
+    await fakeOpenAi.close();
+  }
+});
+
+test("本机 DeepAgent 未配置模型时的错误响应", async () => {
+  const backend = backendFactory.create({
+    storage: createStorage(),
+    crypto: createCryptoAdapter(),
+    net: createNetAdapter(),
+  });
+  const tested = await call(backend, "POST", "/api/deepagent/test", {});
+  assert.equal(tested.status, 400);
+  assert.equal(tested.body.error.code, "DEEPAGENT_NOT_CONFIGURED");
+  const sse = await collectStream(backend, "POST", "/api/deepagent/chat", { message: "hi" });
+  assert.match(sse, /"type":"error"/);
+});

@@ -7,6 +7,21 @@ import { AuditLog } from "./audit.ts";
 import { AdminAuth } from "./auth.ts";
 import { ConfigStore, DEFAULT_DATA_DIR } from "./config.ts";
 import {
+  DeepAgentStore,
+  bridgeFailure,
+  bridgeSuccess,
+  deleteDeepAgentSession,
+  getDeepAgentRemote,
+  getDeepAgentSession,
+  getDeepAgentTools,
+  listDeepAgentSessions,
+  openDeepAgentStream,
+  parseArgumentsJson,
+  syncDeepAgent,
+  testDeepAgent,
+  verifyBridgeToken,
+} from "./deepagent.ts";
+import {
   McpAuthError,
   McpClient,
   McpHttpError,
@@ -46,6 +61,23 @@ const STATIC_FILES: Record<string, { file: string; type: string }> = {
   "/styles.css": { file: "styles.css", type: "text/css; charset=utf-8" },
   "/favicon.svg": { file: "favicon.svg", type: "image/svg+xml" },
   "/login": { file: "index.html", type: "text/html; charset=utf-8" },
+  "/mobile/": { file: "mobile/index.html", type: "text/html; charset=utf-8" },
+  "/mobile/index.html": { file: "mobile/index.html", type: "text/html; charset=utf-8" },
+  "/mobile/app.js": { file: "mobile/app.js", type: "text/javascript; charset=utf-8" },
+  "/mobile/local-backend.js": {
+    file: "mobile/local-backend.js",
+    type: "text/javascript; charset=utf-8",
+  },
+  "/mobile/local-boot.js": {
+    file: "mobile/local-boot.js",
+    type: "text/javascript; charset=utf-8",
+  },
+  "/mobile/styles.css": { file: "mobile/styles.css", type: "text/css; charset=utf-8" },
+  "/mobile/manifest.webmanifest": {
+    file: "mobile/manifest.webmanifest",
+    type: "application/manifest+json; charset=utf-8",
+  },
+  "/mobile/icon.svg": { file: "mobile/icon.svg", type: "image/svg+xml" },
 };
 
 export type AppOptions = {
@@ -64,6 +96,7 @@ export type ClusterApp = {
   server: http.Server;
   auth: AdminAuth;
   store: ConfigStore;
+  deepagent: DeepAgentStore;
   monitor: Monitor;
   audit: AuditLog;
   batch: BatchManager;
@@ -240,6 +273,7 @@ export function createApp(options: AppOptions = {}): ClusterApp {
     secret: options.secret,
     monitorIntervalMs: options.monitorIntervalMs,
   });
+  const deepagent = new DeepAgentStore({ dataDir, cluster: store });
   const audit = new AuditLog(dataDir);
   const batch = new BatchManager(store);
   const monitor = new Monitor({ store, autoStart: false });
@@ -295,6 +329,110 @@ export function createApp(options: AppOptions = {}): ClusterApp {
     }
   }
 
+  function requestOrigin(req: http.IncomingMessage): string {
+    const host = String(req.headers.host ?? "").trim();
+    if (!host) throw new HttpError(400, "INVALID_HOST", "缺少 Host 请求头");
+    return `http://${host}`;
+  }
+
+  async function proxyDeepAgentStream(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    pathname: string,
+    body: Record<string, unknown>
+  ): Promise<void> {
+    const controller = new AbortController();
+    const onClose = () => controller.abort();
+    req.on("close", onClose);
+    res.on("close", onClose);
+    try {
+      const upstream = await openDeepAgentStream(deepagent, pathname, body, controller.signal);
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-store",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      const reader = upstream.body!.getReader();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done || res.writableEnded) break;
+        if (value) res.write(Buffer.from(value));
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        if (res.headersSent && !res.writableEnded) {
+          res.write(
+            `data: ${JSON.stringify({ type: "error", message: trimError(error, 300) })}\n\n`
+          );
+        } else {
+          throw error;
+        }
+      }
+    } finally {
+      req.off("close", onClose);
+      res.off("close", onClose);
+      if (!res.writableEnded) res.end();
+    }
+  }
+
+  async function handleBridge(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    url: URL,
+    siteId: string,
+    toolsOnly: boolean
+  ): Promise<void> {
+    const method = (req.method ?? "GET").toUpperCase();
+    if (method !== "POST") {
+      sendError(res, 405, "METHOD_NOT_ALLOWED", "MCP bridge 只支持 POST");
+      return;
+    }
+    let token = "";
+    try {
+      token = store.getToken(siteId);
+    } catch {
+      token = "";
+    }
+    try {
+      store.getSite(siteId);
+      if (toolsOnly) {
+        const listed = await listSiteTools(store, siteId);
+        sendJson(res, 200, bridgeSuccess(listed));
+        return;
+      }
+      const body = await readJsonBody(req);
+      if (!isPlainObject(body)) throw new HttpError(400, "INVALID_BODY", "请求体必须是对象");
+      const args = parseArgumentsJson(
+        body.arguments_json !== undefined ? body.arguments_json : body.arguments
+      );
+      const { tool, args: parsedArgs } = validateToolCall(body.tool, args);
+      const result = await invokeTool(store, siteId, tool, parsedArgs);
+      audit.record({
+        siteId,
+        action: "agent.mcp_bridge",
+        detail: `${tool} ${summarizeArguments(parsedArgs)}`,
+        ok: true,
+      });
+      sendJson(res, 200, bridgeSuccess(result.result));
+    } catch (error) {
+      const code =
+        error instanceof HttpError
+          ? error.code
+          : error instanceof McpAuthError
+            ? "100401"
+            : "509001";
+      const message = redactSecrets(trimError(error, 500), [token]);
+      audit.record({
+        siteId,
+        action: "agent.mcp_bridge",
+        detail: toolsOnly ? `tools error=${code}` : `call error=${code}`,
+        ok: false,
+      });
+      sendJson(res, 200, bridgeFailure(code, message));
+    }
+  }
+
   async function handleApi(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -302,6 +440,19 @@ export function createApp(options: AppOptions = {}): ClusterApp {
   ): Promise<void> {
     const method = (req.method ?? "GET").toUpperCase();
     const pathname = url.pathname;
+
+    const bridgeMatch = /^\/api\/agent\/mcp-bridge\/([^/]+)(?:\/(tools))?$/.exec(pathname);
+    if (bridgeMatch) {
+      await handleBridge(
+        req,
+        res,
+        url,
+        decodeURIComponent(bridgeMatch[1]),
+        bridgeMatch[2] === "tools"
+      );
+      return;
+    }
+
     if (pathname === "/api/admin/session" && method === "POST") {
       const peer = normalizePeerIp(req.socket.remoteAddress);
       sendOk(res, { role: "admin", peer_ip: peer, version: APP_VERSION });
@@ -438,6 +589,122 @@ export function createApp(options: AppOptions = {}): ClusterApp {
     if (batchMatch && method === "GET") {
       sendOk(res, { job: batch.get(decodeURIComponent(batchMatch[1])) });
       return;
+    }
+
+    if (pathname === "/api/deepagent" && method === "GET") {
+      sendOk(res, { config: deepagent.toView() });
+      return;
+    }
+
+    if (pathname === "/api/deepagent" && method === "PUT") {
+      const body = await readJsonBody(req);
+      const config = deepagent.update(body);
+      audit.record({
+        siteId: null,
+        action: "deepagent.config.save",
+        detail: `fields=${isPlainObject(body) ? Object.keys(body).join(",") : "invalid"}`,
+        ok: true,
+      });
+      sendOk(res, { config });
+      return;
+    }
+
+    if (pathname === "/api/deepagent/test" && method === "POST") {
+      const result = await testDeepAgent(deepagent);
+      audit.record({
+        siteId: null,
+        action: "deepagent.test",
+        detail: `reachable=true, ready=${result.remote && isPlainObject(result.remote) && result.remote.ready === true ? "true" : "false"}`,
+        ok: true,
+      });
+      sendOk(res, result);
+      return;
+    }
+
+    if (pathname === "/api/deepagent/remote" && method === "GET") {
+      sendOk(res, await getDeepAgentRemote(deepagent));
+      return;
+    }
+
+    if (pathname === "/api/deepagent/tools" && method === "GET") {
+      sendOk(res, await getDeepAgentTools(deepagent));
+      return;
+    }
+
+    if (pathname === "/api/deepagent/sync" && method === "POST") {
+      const result = await syncDeepAgent(deepagent, store, requestOrigin(req));
+      audit.record({
+        siteId: null,
+        action: "deepagent.sync",
+        detail: `sites=${result.sites.map((site) => `${site.siteId}:${site.toolCount}`).join(",")}, tools=${result.tools.join(",")}`,
+        ok: true,
+      });
+      sendOk(res, result);
+      return;
+    }
+
+    if (pathname === "/api/deepagent/chat" && method === "POST") {
+      const body = await readJsonBody(req);
+      if (!isPlainObject(body)) throw new HttpError(400, "INVALID_BODY", "请求体必须是对象");
+      if (typeof body.message !== "string" || !body.message.trim()) {
+        throw new HttpError(400, "INVALID_MESSAGE", "message 不能为空");
+      }
+      const payload = {
+        message: body.message,
+        threadId: typeof body.threadId === "string" ? body.threadId : "",
+        workMode: typeof body.workMode === "string" ? body.workMode : "",
+        reqId: typeof body.reqId === "string" ? body.reqId : "",
+      };
+      audit.record({
+        siteId: null,
+        action: "deepagent.chat",
+        detail: `message=<${payload.message.length} chars>, thread=${payload.threadId || "new"}`,
+        ok: true,
+      });
+      await proxyDeepAgentStream(req, res, "/api/agent/chat", payload);
+      return;
+    }
+
+    if (pathname === "/api/deepagent/approve" && method === "POST") {
+      const body = await readJsonBody(req);
+      if (!isPlainObject(body)) throw new HttpError(400, "INVALID_BODY", "请求体必须是对象");
+      const threadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+      if (!threadId) throw new HttpError(400, "INVALID_THREAD_ID", "缺少 threadId");
+      const payload = {
+        threadId,
+        approve: body.approve !== false,
+        decisions: Array.isArray(body.decisions) ? body.decisions : [],
+      };
+      audit.record({
+        siteId: null,
+        action: "deepagent.approve",
+        detail: `thread=${threadId}, approve=${payload.approve}`,
+        ok: true,
+      });
+      await proxyDeepAgentStream(req, res, "/api/agent/chat/approve", payload);
+      return;
+    }
+
+    if (pathname === "/api/deepagent/sessions" && method === "GET") {
+      const limit = clampInt(url.searchParams.get("limit"), 50, 1, 500);
+      sendOk(res, await listDeepAgentSessions(deepagent, limit));
+      return;
+    }
+
+    const agentSessionMatch = /^\/api\/deepagent\/sessions\/([^/]+)$/.exec(pathname);
+    if (agentSessionMatch) {
+      const threadId = decodeURIComponent(agentSessionMatch[1]);
+      if (!JOB_ID_PATTERN.test(threadId)) {
+        throw new HttpError(400, "INVALID_THREAD_ID", "threadId 不合法");
+      }
+      if (method === "GET") {
+        sendOk(res, await getDeepAgentSession(deepagent, threadId));
+        return;
+      }
+      if (method === "DELETE") {
+        sendOk(res, await deleteDeepAgentSession(deepagent, threadId));
+        return;
+      }
     }
 
     const siteMatch = /^\/api\/sites\/([^/]+)(?:\/(.*))?$/.exec(pathname);
@@ -619,6 +886,11 @@ export function createApp(options: AppOptions = {}): ClusterApp {
       sendError(res, 405, "METHOD_NOT_ALLOWED", "只支持 GET");
       return;
     }
+    if (url.pathname === "/mobile") {
+      res.writeHead(302, { Location: `/mobile/${url.search}` });
+      res.end();
+      return;
+    }
     const entry = STATIC_FILES[url.pathname];
     if (!entry) {
       sendError(res, 404, "NOT_FOUND", "页面不存在");
@@ -663,17 +935,26 @@ export function createApp(options: AppOptions = {}): ClusterApp {
         const url = new URL(req.url ?? "/", "http://localhost");
         if (url.pathname.startsWith("/api/")) {
           const supplied = auth.extractBearer(req.headers.authorization);
-          if (!supplied) {
-            sendError(res, 401, "UNAUTHORIZED", "Bearer token is required", {
-              "WWW-Authenticate": "Bearer",
-            });
-            return;
-          }
-          if (!auth.verify(supplied)) {
-            sendError(res, 401, "UNAUTHORIZED", "管理员 Token 无效", {
-              "WWW-Authenticate": "Bearer",
-            });
-            return;
+          if (url.pathname.startsWith("/api/agent/mcp-bridge/")) {
+            if (!supplied || !verifyBridgeToken(deepagent, supplied)) {
+              sendError(res, 401, "UNAUTHORIZED", "Bridge Token 无效", {
+                "WWW-Authenticate": "Bearer",
+              });
+              return;
+            }
+          } else {
+            if (!supplied) {
+              sendError(res, 401, "UNAUTHORIZED", "Bearer token is required", {
+                "WWW-Authenticate": "Bearer",
+              });
+              return;
+            }
+            if (!auth.verify(supplied)) {
+              sendError(res, 401, "UNAUTHORIZED", "管理员 Token 无效", {
+                "WWW-Authenticate": "Bearer",
+              });
+              return;
+            }
           }
           await handleApi(req, res, url);
         } else {
@@ -738,7 +1019,7 @@ export function createApp(options: AppOptions = {}): ClusterApp {
     });
   }
 
-  return { server, auth, store, monitor, audit, batch, listen, close };
+  return { server, auth, store, deepagent, monitor, audit, batch, listen, close };
 }
 
 function normalizePeerIp(address: string | undefined): string {

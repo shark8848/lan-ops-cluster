@@ -6,3 +6,7 @@ dist/
 .DS_Store
 server.pid
 server.log
+android/.gradle/
+android/local.properties
+android/**/build/
+android/.idea/

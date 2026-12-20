@@ -492,6 +492,15 @@ export class ConfigStore {
     return this.decryptToken(site.tokenEncrypted);
   }
 
+  /** 供其它本地配置模块（如 DeepAgent 凭证）复用同一主密钥加密。 */
+  encryptSecret(plain: string): string {
+    return this.encryptToken(plain);
+  }
+
+  decryptSecret(encrypted: string): string {
+    return this.decryptToken(encrypted);
+  }
+
   toView(): ConfigView {
     return {
       settings: this.getSettings(),

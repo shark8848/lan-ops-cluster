@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="light" />
+    <meta name="theme-color" content="#173f33" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <title>LAN Ops Mobile · IKC MCP 监控台</title>
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <section id="loginScreen" class="login-screen">
+      <div class="login-hero">
+        <div class="login-brand">
+          <span class="brand-mark">L</span>
+          <div>
+            <strong>LAN Ops Cluster</strong>
+            <span>IKC MCP 移动监控台</span>
+          </div>
+        </div>
+        <p class="login-tagline">在任何地点查看 MCP 站点状态、任务、文件，并把站点接入 DeepAgent。</p>
+        <div class="login-chips">
+          <span>MCP</span>
+          <span>SSE</span>
+          <span>DEEPAGENT</span>
+        </div>
+      </div>
+      <form id="loginForm" class="login-card" autocomplete="off">
+        <span class="section-kicker">ADMIN ACCESS</span>
+        <h1>登录监控台</h1>
+        <p class="muted">使用控制台管理员 Token（<code>data/admin-token</code>），不是节点 MCP Token。</p>
+        <div class="notice error" id="loginError" hidden></div>
+        <label class="field">
+          <span>管理员 Token</span>
+          <input
+            id="loginToken"
+            name="token"
+            type="password"
+            autocomplete="off"
+            placeholder="输入 admin-token"
+            required
+          />
+        </label>
+        <button class="btn primary block" id="loginSubmit" type="submit">进入控制台</button>
+        <p class="login-hint">
+          Token 仅保存在当前页面内存中，不写入浏览器存储。刷新页面或退出登录后需重新输入。
+        </p>
+      </form>
+    </section>
+
+    <div id="app" class="app" hidden>
+      <header class="appbar" id="appbar">
+        <div class="appbar-title">
+          <span class="brand-dot">L</span>
+          <div class="appbar-text">
+            <strong id="appTitle">总览</strong>
+            <span id="appSub">LAN Ops Cluster</span>
+          </div>
+        </div>
+        <div class="appbar-actions">
+          <span class="live-pill" id="liveState"><i class="dot"></i><span>连接中</span></span>
+          <button class="icon-btn" id="refreshBtn" type="button" aria-label="立即巡检">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          </button>
+        </div>
+      </header>
+      <main id="view" class="view"></main>
+      <nav class="tabbar" id="tabbar" aria-label="主导航">
+        <button type="button" class="tab-btn is-active" data-tab="overview">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg>
+          <span>总览</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="tasks">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+          <span>任务</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="batch">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17l6-5-6-5"/><path d="M12 19h8"/></svg>
+          <span>批量</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="agent">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8M8 13h5"/></svg>
+          <span>Agent</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="more">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+          <span>更多</span>
+        </button>
+      </nav>
+    </div>
+
+    <div id="overlay" class="overlay" hidden>
+      <div class="overlay-backdrop" data-overlay-close></div>
+      <section class="overlay-panel" role="dialog" aria-modal="true">
+        <header class="overlay-head">
+          <button class="icon-btn" type="button" data-overlay-close aria-label="返回">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
+          <div class="overlay-heading">
+            <h2 id="overlayTitle">站点</h2>
+            <span id="overlaySub"></span>
+          </div>
+          <span class="pill" id="overlayStatus"></span>
+        </header>
+        <div class="seg-tabs" id="overlayTabs"></div>
+        <div class="overlay-body" id="overlayBody"></div>
+      </section>
+    </div>
+
+    <div id="sheet" class="sheet-layer" hidden>
+      <div class="sheet-backdrop" data-sheet-close></div>
+      <section class="sheet" role="dialog" aria-modal="true">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <header class="sheet-head">
+          <h3 id="sheetTitle"></h3>
+          <button class="icon-btn" type="button" data-sheet-close aria-label="关闭">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+          </button>
+        </header>
+        <div class="sheet-body" id="sheetBody"></div>
+        <div class="sheet-actions" id="sheetActions"></div>
+      </section>
+    </div>
+
+    <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+    <script defer src="./local-backend.js"></script>
+    <script defer src="./local-boot.js"></script>
+    <script defer src="./app.js"></script>
+  </body>
+</html>

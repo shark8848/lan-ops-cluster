@@ -1,0 +1,49 @@
+# LAN Ops Mobile（Android 独立运行版）
+
+Android 端监控台 + 内置 DeepAgent。**不依赖 lan-ops-cluster 服务、不依赖外部 DeepAgent 服务**：
+
+- 页面、站点配置、巡检、任务、文件、命令、批量、审计、DeepAgent Agent Loop 全部打包在 APK 内
+  （来自仓库 `public/mobile/`，通过 Gradle `assets.srcDirs("../../public/mobile")` 直接打入）。
+- `MainActivity.java`：WebView 加载 `file:///android_asset/index.html`，自动进入本机模式。
+- `NativeBridge.java`：仅提供三项原生能力：
+  - HTTP / SSE 网络桥（`request` / `startStream`），绕过 WebView CORS，支持内网自签证书
+    （站点 / 模型配置关闭 TLS 校验时）；
+  - Android Keystore AES-GCM 加密（`seal` / `unseal`），保存 MCP admin token 与模型 API Key；
+  - 应用私有目录存储（配置、审计、会话）。
+- 直接在手机上连接各 MCP 站点（HTTPS JSON-RPC）和配置的 OpenAI 兼容模型端点。
+
+## 前置条件
+
+- JDK 17
+- Android SDK（`compileSdk = 35`，`minSdk = 26`），安装到 `ANDROID_HOME`
+- Android Studio（推荐）或 Gradle 8.9+
+
+本工程未提交 `gradle-wrapper.jar`；用 Android Studio 打开 `android/` 目录会自动使用本机 Gradle 同步，
+或在已安装 Gradle 的机器上先执行 `gradle wrapper`。
+
+## 构建与安装
+
+```bash
+cd android
+# Android Studio：Open → 选择 android/ 目录 → Sync → Run
+
+# 命令行（本机已装 Gradle 8.9+ 与 Android SDK 35）
+gradle assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+## 使用（无需服务器）
+
+1. 首次打开直接进入控制台（本机模式自动登录，无管理员 Token 页面）。
+2. **更多 → 集群配置**：为需要的站点填写 MCP Endpoint 与 admin token（可在站点配置页“测试连接”）。
+   手机需要能访问目标 MCP 主机所在网络；自签 HTTPS 保持“校验 TLS”关闭即可。
+3. **总览 / 任务 / 批量 / 更多**：功能与桌面控制台一致，直接由手机访问 MCP 主机。
+4. **Agent → 配置**：
+   - 填写模型名称与 OpenAI 兼容模型 Endpoint（例如 `https://api.openai.com/v1` 或内网网关）；
+   - 可配置 API Key、temperature、max_tokens、extra_body、是否忽略 TLS 校验、工作模式
+     （`auto` / `approval`）；
+   - 勾选要接入的 MCP 站点，点“测试模型”验证模型端点，再点“保存并同步 MCP”。
+5. **Agent → 对话**：本机 Agent 直接调用模型，并把选中的 MCP 站点作为工具执行；
+   `approval` 模式下写工具调用会先弹出审批卡片。会话保存在本机，可在 **Agent → 会话** 回看/删除。
+
+> 手机必须能访问各 MCP 站点与所配置的模型端点；不再需要任何 cluster / deep-agent 中间服务。

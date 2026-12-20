@@ -1,0 +1,31 @@
+services:
+  lan-ops-cluster:
+    image: ${LAN_OPS_CLUSTER_IMAGE:-lan-ops-cluster:0.1.0}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP_VERSION: "0.1.0"
+    container_name: lan-ops-cluster
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5195:5195"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "5195"
+      LAN_OPS_CLUSTER_DATA_DIR: "/app/data"
+      MONITOR_INTERVAL_MS: "${MONITOR_INTERVAL_MS:-30000}"
+      STATUS_TIMEOUT_MS: "${STATUS_TIMEOUT_MS:-8000}"
+      # LAN_OPS_ADMIN_TOKEN: "${LAN_OPS_ADMIN_TOKEN:-}"
+    volumes:
+      - ./data:/app/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

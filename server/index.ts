@@ -17,7 +17,9 @@ app
     } else {
       console.log(`[${APP_NAME}] 管理员 Token 文件：${app.auth.filePath}`);
     }
-    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+    if (host === "0.0.0.0" || host === "::") {
+      console.log(`[${APP_NAME}] 监听 ${host}（容器/反代模式）；请仅通过 127.0.0.1 端口映射或可信反代暴露`);
+    } else if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
       console.warn(`[${APP_NAME}] 注意：当前监听 ${host}，请勿在不可信网络暴露 admin token 控制台`);
     }
   })

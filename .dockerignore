@@ -1,0 +1,14 @@
+.git
+.github
+.gitignore
+data
+node_modules
+tests
+release
+*.log
+*.pid
+.env
+.env.*
+!.env.example
+.DS_Store
+README.md

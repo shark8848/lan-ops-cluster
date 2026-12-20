@@ -1,0 +1,18 @@
+{
+  "name": "LAN Ops Mobile",
+  "short_name": "LAN Ops",
+  "description": "IKC MCP 移动监控台：巡检、任务、文件、批量运维与 DeepAgent 接入",
+  "start_url": "/mobile/",
+  "scope": "/mobile/",
+  "display": "standalone",
+  "background_color": "#f2f6f5",
+  "theme_color": "#173f33",
+  "icons": [
+    {
+      "src": "/mobile/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
