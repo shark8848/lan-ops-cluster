@@ -32,6 +32,17 @@ gradle assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
+### GitHub Actions 构建
+
+在仓库 **Actions → Android APK → Run workflow** 运行构建（工作流合入默认分支后可手动触发）。
+修改 `android/`、`public/mobile/` 或 Android 工作流的推送及拉取请求也会自动构建。
+完成后下载 **Artifacts → lan-ops-mobile-debug**，解压得到 APK 和 `SHA256SUMS`。
+将 APK 传到 Android 8.0 及以上设备，允许安装该来源的应用后即可安装。
+
+该安装包使用调试签名，仅用于直接安装体验，不用于应用商店发布。不同构建的调试签名可能不同，
+无法覆盖安装时需先卸载旧版（会清除本机配置和会话）；正式发布应使用固定且安全保存的发布密钥。
+构建产物保留 30 天。
+
 ## 使用（无需服务器）
 
 1. 首次打开直接进入控制台（本机模式自动登录，无管理员 Token 页面）。
