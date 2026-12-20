@@ -42,9 +42,9 @@ jobs:
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$APK"
           "$ANDROID_HOME/build-tools/34.0.0/zipalign" -c -v 4 "$APK"
           mkdir -p dist
-          cp "$APK" dist/lan-ops-mobile-0.1.0-debug.apk
+          cp "$APK" dist/lan-ops-mobile-0.1.1-debug.apk
           cd dist
-          sha256sum lan-ops-mobile-0.1.0-debug.apk > SHA256SUMS
+          sha256sum lan-ops-mobile-0.1.1-debug.apk > SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lan-ops-mobile-debug

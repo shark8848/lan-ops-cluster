@@ -27,15 +27,36 @@
   }
 
   function createNativeStorage() {
+    const clusterKey = "lanops.cluster.v1";
+    // 先写入成功再移除旧副本；已有浏览器配置始终优先，避免恢复已清除的 Token。
+    if (localStorage.getItem(clusterKey) === null) {
+      const legacy = window.LanOpsNative.storageGet(clusterKey);
+      if (legacy !== null && legacy !== undefined) {
+        localStorage.setItem(clusterKey, String(legacy));
+      }
+    }
+    window.LanOpsNative.storageRemove(clusterKey);
+    if (window.LanOpsNative.storageGet(clusterKey) != null) {
+      throw new Error("无法移除旧站点配置，请重新打开应用以完成迁移");
+    }
     return {
       getItem(key) {
+        if (key === clusterKey) return localStorage.getItem(key);
         const value = window.LanOpsNative.storageGet(String(key));
         return value === null || value === undefined ? null : String(value);
       },
       setItem(key, value) {
+        if (key === clusterKey) {
+          localStorage.setItem(key, value);
+          return;
+        }
         window.LanOpsNative.storageSet(String(key), String(value));
       },
       removeItem(key) {
+        if (key === clusterKey) {
+          localStorage.removeItem(key);
+          return;
+        }
         window.LanOpsNative.storageRemove(String(key));
       },
     };
@@ -291,7 +312,14 @@
     };
   }
 
-  const storage = hasNative && window.LanOpsNative.storageGet ? createNativeStorage() : createWebStorage();
+  let storage;
+  try {
+    storage = hasNative && window.LanOpsNative.storageGet ? createNativeStorage() : createWebStorage();
+  } catch (error) {
+    console.error("本机存储初始化失败", error);
+    document.body.textContent = "本机存储初始化或迁移失败，未加载默认配置。请检查存储空间和 WebView 设置后重新打开应用。";
+    throw error;
+  }
   const cryptoAdapter =
     hasNative && window.LanOpsNative.seal ? createNativeCrypto() : createWebCryptoAdapter();
   const net = hasNative && window.LanOpsNative.request ? createNativeNet() : createWebNet();

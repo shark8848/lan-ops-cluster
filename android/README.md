@@ -9,7 +9,11 @@ Android 端监控台 + 内置 DeepAgent。**不依赖 lan-ops-cluster 服务、�
   - HTTP / SSE 网络桥（`request` / `startStream`），绕过 WebView CORS，支持内网自签证书
     （站点 / 模型配置关闭 TLS 校验时）；
   - Android Keystore AES-GCM 加密（`seal` / `unseal`），保存 MCP admin token 与模型 API Key；
-  - 应用私有目录存储（配置、审计、会话）。
+  - 应用私有目录存储（模型配置、审计、会话）。
+- 站点配置（含加密的 admin token）保存在 WebView `localStorage` 的 `lanops.cluster.v1` 中，
+  关闭或重启应用后保留；加密密钥仍由 Android Keystore 保管，不写入浏览器缓存。
+  旧版本的站点配置在首次启动时自动迁移，写入成功后删除旧副本；已有浏览器配置不会被旧副本覆盖。
+  清除应用数据或卸载会丢失配置与密钥，不能仅复制浏览器密文到其他设备使用。
 - 直接在手机上连接各 MCP 站点（HTTPS JSON-RPC）和配置的 OpenAI 兼容模型端点。
 
 ## 前置条件

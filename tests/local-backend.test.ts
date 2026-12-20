@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import { startFakeMcpServer } from "./fake-mcp.ts";
 import { startFakeOpenAi } from "./fake-openai.ts";
@@ -38,6 +39,112 @@ function createCryptoAdapter() {
     },
   };
 }
+
+function bootAndroidStorage(
+  webStorage = createStorage(),
+  nativeStorage = createStorage(),
+  body = { textContent: "" }
+) {
+  let adapters: {
+    storage: Pick<ReturnType<typeof createStorage>, "getItem" | "setItem" | "removeItem">;
+    crypto: { seal(value: string): Promise<string>; unseal(value: string): Promise<string> };
+  } | undefined;
+  const crypto = createCryptoAdapter();
+  const window = {
+    fetch,
+    LanOpsNative: {
+      storageGet: nativeStorage.getItem,
+      storageSet: nativeStorage.setItem,
+      storageRemove: nativeStorage.removeItem,
+      ...crypto,
+    },
+  };
+  vm.runInNewContext(
+    fs.readFileSync(path.join(PROJECT_ROOT, "public/mobile/local-boot.js"), "utf8"),
+    {
+      window,
+      localStorage: webStorage,
+      location: { search: "", protocol: "file:", href: "file:///android_asset/index.html" },
+      document: { body },
+      console: { error: () => {} },
+      URLSearchParams,
+      TextEncoder,
+      LanOpsLocalBackend: {
+        create(options: NonNullable<typeof adapters>) {
+          adapters = options;
+          return { start() {} };
+        },
+      },
+    }
+  );
+  assert.ok(adapters);
+  return adapters;
+}
+
+test("Android 站点 Token 加密写入 localStorage，重启后可读取并清除", async () => {
+  const web = createStorage();
+  const native = createStorage();
+  const first = bootAndroidStorage(web, native);
+  const backend = backendFactory.create(first);
+  const saved = await call(backend, "PUT", "/api/config", {
+    sites: [{ id: "31", token: "test-persistent-token" }],
+  });
+  assert.equal(saved.status, 200);
+  const raw = web.getItem("lanops.cluster.v1");
+  assert.ok(raw);
+  assert.equal(raw.includes("test-persistent-token"), false);
+  assert.equal(native.getItem("lanops.cluster.v1"), null);
+  assert.ok(native.getItem("lanops.deepagent.v1"));
+  const restarted = bootAndroidStorage(web, native);
+  const stored = JSON.parse(raw).sites.find((site: { id: string }) => site.id === "31");
+  assert.equal(await restarted.crypto.unseal(stored.tokenEncrypted), "test-persistent-token");
+  const restored = backendFactory.create(restarted);
+  assert.equal(restored.getSiteView("31").hasToken, true);
+  const cleared = await call(restored, "PUT", "/api/config", {
+    sites: [{ id: "31", clearToken: true }],
+  });
+  assert.equal(cleared.status, 200);
+  assert.equal(backendFactory.create(bootAndroidStorage(web, native)).getSiteView("31").hasToken, false);
+});
+
+test("Android 旧站点配置原样迁移，已有浏览器配置优先且删除后不复活", () => {
+  const web = createStorage();
+  const native = createStorage();
+  const key = "lanops.cluster.v1";
+  const legacy = '{"sites":[{"id":"31","tokenEncrypted":"enc:fixture"}]}';
+  native.setItem(key, legacy);
+  bootAndroidStorage(web, native);
+  assert.equal(web.getItem(key), legacy);
+  assert.equal(native.getItem(key), null);
+  native.setItem(key, legacy);
+  web.setItem(key, '{"sites":[]}');
+  const adapters = bootAndroidStorage(web, native);
+  assert.equal(web.getItem(key), '{"sites":[]}');
+  assert.equal(native.getItem(key), null);
+  adapters.storage.removeItem(key);
+  bootAndroidStorage(web, native);
+  assert.equal(web.getItem(key), null);
+});
+
+test("Android 迁移写入失败时保留旧配置并显示错误", () => {
+  const web = createStorage();
+  const native = createStorage();
+  const body = { textContent: "" };
+  native.setItem("lanops.cluster.v1", '{"sites":[]}');
+  web.setItem = () => { throw new Error("QuotaExceededError"); };
+  assert.throws(() => bootAndroidStorage(web, native, body), /QuotaExceededError/);
+  assert.equal(native.getItem("lanops.cluster.v1"), '{"sites":[]}');
+  assert.match(body.textContent, /迁移失败/);
+});
+
+test("Android 迁移无法删除旧副本时不继续启动", () => {
+  const web = createStorage();
+  const native = createStorage();
+  native.setItem("lanops.cluster.v1", '{"sites":[]}');
+  native.removeItem = () => {};
+  assert.throws(() => bootAndroidStorage(web, native), /无法移除旧站点配置/);
+  assert.equal(web.getItem("lanops.cluster.v1"), '{"sites":[]}');
+});
 
 function createNetAdapter() {
   return {
