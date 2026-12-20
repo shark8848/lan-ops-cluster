@@ -6,7 +6,7 @@ Android 端监控台 + 内置 DeepAgent。**不依赖 lan-ops-cluster 服务、�
   （来自仓库 `public/mobile/`，通过 Gradle `assets.srcDirs("../../public/mobile")` 直接打入）。
 - `MainActivity.java`：WebView 加载 `file:///android_asset/index.html`，自动进入本机模式。
 - `NativeBridge.java`：仅提供三项原生能力：
-  - HTTP / SSE 网络桥（`request` / `startStream`），绕过 WebView CORS，支持内网自签证书
+  - HTTP / SSE 网络桥（`requestAsync` / `startStream`），绕过 WebView CORS，支持内网自签证书
     （站点 / 模型配置关闭 TLS 校验时）；
   - Android Keystore AES-GCM 加密（`seal` / `unseal`），保存 MCP admin token 与模型 API Key；
   - 应用私有目录存储（模型配置、审计、会话）。
@@ -46,6 +46,16 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 该安装包使用调试签名，仅用于直接安装体验，不用于应用商店发布。不同构建的调试签名可能不同，
 无法覆盖安装时需先卸载旧版（会清除本机配置和会话）；正式发布应使用固定且安全保存的发布密钥。
 构建产物保留 30 天。
+
+## 性能与响应
+
+- 普通 HTTP 请求在原生后台线程池执行，通过请求 ID 异步回传结果；不再让 WebView JavaScript 等待
+  同步网络调用返回。最多 6 个并发请求和 64 个排队请求，队列满时明确报错。
+- JavaScript 请求等待上限为两倍配置超时加 5 秒（覆盖连接、读取及排队）；超时后忽略迟到回调。
+  超时不代表远端操作已取消，写操作超时后应先确认远端结果，避免重复执行。
+- Agent 流式文本按动画帧合并更新，同帧只更新一次气泡文本和滚动位置；结束或工具状态变化时仍完整刷新。
+- 站点连接、MCP 握手、模型首字响应及服务器执行时间仍取决于网络和远端服务；可禁用暂时不可达的站点，
+  并在站点配置中设置合适的超时。上述优化减少界面阻塞，不承诺降低远端处理时间。
 
 ## 使用（无需服务器）
 

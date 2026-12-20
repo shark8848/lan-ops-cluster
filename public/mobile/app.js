@@ -2659,7 +2659,26 @@ function chatMessageHtml(msg) {
   `;
 }
 
+let chatTextFrame = null;
+const pendingChatText = new Set();
+
+function scheduleChatText(msgId) {
+  pendingChatText.add(msgId);
+  if (chatTextFrame !== null) return;
+  chatTextFrame = requestAnimationFrame(() => {
+    chatTextFrame = null;
+    if (state.view === "agent" && state.agent.tab === "chat") {
+      for (const id of pendingChatText) touchAssistantBubble(id);
+      scrollChatToBottom();
+    }
+    pendingChatText.clear();
+  });
+}
+
 function renderChatMessages() {
+  if (chatTextFrame !== null) cancelAnimationFrame(chatTextFrame);
+  chatTextFrame = null;
+  pendingChatText.clear();
   if (state.view !== "agent" || state.agent.tab !== "chat") return;
   const container = $("#chatMessages");
   if (!container) return;
@@ -2709,8 +2728,7 @@ function handleAgentFrame(frame, msg) {
   const type = frame.type;
   if (type === "token") {
     msg.text += String(frame.content ?? "");
-    touchAssistantBubble(msg.id);
-    scrollChatToBottom();
+    scheduleChatText(msg.id);
     return;
   }
   if (type === "tool_start") {

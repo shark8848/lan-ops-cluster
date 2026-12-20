@@ -17,6 +17,7 @@ import android.webkit.WebView;
  */
 public class MainActivity extends Activity {
     private WebView webView;
+    private NativeBridge nativeBridge;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -34,7 +35,8 @@ public class MainActivity extends Activity {
         settings.setMediaPlaybackRequiresUserGesture(true);
         settings.setAllowFileAccess(true);
         settings.setAllowContentAccess(false);
-        webView.addJavascriptInterface(new NativeBridge(this, webView), "LanOpsNative");
+        nativeBridge = new NativeBridge(this, webView);
+        webView.addJavascriptInterface(nativeBridge, "LanOpsNative");
         setContentView(webView);
         webView.loadUrl("file:///android_asset/index.html");
     }
@@ -67,6 +69,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (nativeBridge != null) nativeBridge.close();
         if (webView != null) {
             webView.removeJavascriptInterface("LanOpsNative");
             webView.destroy();

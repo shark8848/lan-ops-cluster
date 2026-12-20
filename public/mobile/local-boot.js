@@ -136,6 +136,12 @@
   }
 
   function createNativeNet() {
+    const requests = new Map();
+    let nextRequestId = 0;
+    window.__lanOpsResponse = function (id, raw) {
+      const entry = requests.get(String(id));
+      if (entry) entry.resolve(raw);
+    };
     const streams = new Map();
     window.__lanOpsStreamChunk = function (id, chunk) {
       const entry = streams.get(String(id));
@@ -147,14 +153,29 @@
     };
     return {
       async request(opts) {
-        const raw = window.LanOpsNative.request(
-          String(opts.url),
-          String(opts.method || "POST"),
-          JSON.stringify(opts.headers || {}),
-          opts.body === undefined || opts.body === null ? null : String(opts.body),
-          opts.tlsVerify !== false,
-          Math.round(opts.timeoutMs || 15000)
-        );
+        const id = `r${++nextRequestId}`;
+        const timeoutMs = Math.max(1000, Math.round(opts.timeoutMs || 15000));
+        let timer;
+        let raw;
+        try {
+          raw = await new Promise((resolve, reject) => {
+            requests.set(id, { resolve });
+            // 包含连接、读取及排队时间，避免原生回调丢失后一直等待。
+            timer = setTimeout(() => reject(new Error("本机 HTTP 请求超时")), timeoutMs * 2 + 5000);
+            window.LanOpsNative.requestAsync(
+              id,
+              String(opts.url),
+              String(opts.method || "POST"),
+              JSON.stringify(opts.headers || {}),
+              opts.body === undefined || opts.body === null ? null : String(opts.body),
+              opts.tlsVerify !== false,
+              timeoutMs
+            );
+          });
+        } finally {
+          clearTimeout(timer);
+          requests.delete(id);
+        }
         let parsed;
         try {
           parsed = JSON.parse(String(raw));
@@ -322,7 +343,7 @@
   }
   const cryptoAdapter =
     hasNative && window.LanOpsNative.seal ? createNativeCrypto() : createWebCryptoAdapter();
-  const net = hasNative && window.LanOpsNative.request ? createNativeNet() : createWebNet();
+  const net = hasNative && window.LanOpsNative.requestAsync ? createNativeNet() : createWebNet();
 
   if (!globalThis.LanOpsLocalBackend) {
     console.error("LanOps 本机内核未加载");

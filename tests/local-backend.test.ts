@@ -43,11 +43,19 @@ function createCryptoAdapter() {
 function bootAndroidStorage(
   webStorage = createStorage(),
   nativeStorage = createStorage(),
-  body = { textContent: "" }
+  body = { textContent: "" },
+  networkBridge = {}
 ) {
   let adapters: {
     storage: Pick<ReturnType<typeof createStorage>, "getItem" | "setItem" | "removeItem">;
     crypto: { seal(value: string): Promise<string>; unseal(value: string): Promise<string> };
+    net: {
+      request(options: { url: string; timeoutMs?: number }): Promise<{
+        status: number;
+        headers: Record<string, string>;
+        body: string;
+      }>;
+    };
   } | undefined;
   const crypto = createCryptoAdapter();
   const window = {
@@ -57,7 +65,9 @@ function bootAndroidStorage(
       storageSet: nativeStorage.setItem,
       storageRemove: nativeStorage.removeItem,
       ...crypto,
+      ...networkBridge,
     },
+    __lanOpsResponse: undefined as ((id: string, raw: string) => void) | undefined,
   };
   vm.runInNewContext(
     fs.readFileSync(path.join(PROJECT_ROOT, "public/mobile/local-boot.js"), "utf8"),
@@ -69,6 +79,8 @@ function bootAndroidStorage(
       console: { error: () => {} },
       URLSearchParams,
       TextEncoder,
+      setTimeout,
+      clearTimeout,
       LanOpsLocalBackend: {
         create(options: NonNullable<typeof adapters>) {
           adapters = options;
@@ -78,8 +90,59 @@ function bootAndroidStorage(
     }
   );
   assert.ok(adapters);
-  return adapters;
+  return { ...adapters, bridgeWindow: window };
 }
+
+test("Android HTTP 桥非阻塞并发，乱序回调正确关联请求", async () => {
+  const pending: string[] = [];
+  const { net, bridgeWindow } = bootAndroidStorage(undefined, undefined, undefined, {
+    request() { assert.fail("must not call the synchronous bridge"); },
+    requestAsync(id: string) { pending.push(id); },
+  });
+  const first = net.request({ url: "https://slow.example" });
+  const second = net.request({ url: "https://fast.example" });
+  assert.equal(pending.length, 2);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  bridgeWindow.__lanOpsResponse!(pending[1], JSON.stringify({
+    status: 200, headers: { "Content-Type": "application/json" }, body: "second",
+  }));
+  assert.equal((await second).body, "second");
+  bridgeWindow.__lanOpsResponse!(pending[0], JSON.stringify({
+    status: 200, headers: { "Content-Type": "application/json" }, body: "first",
+  }));
+  const response = await first;
+  assert.equal(response.body, "first");
+  assert.equal(response.headers["content-type"], "application/json");
+});
+
+test("Android HTTP 桥报告原生错误和非法响应", async () => {
+  const pending: string[] = [];
+  const { net, bridgeWindow } = bootAndroidStorage(undefined, undefined, undefined, {
+    requestAsync(id: string) { pending.push(id); },
+  });
+  const failed = net.request({ url: "https://offline.example" });
+  bridgeWindow.__lanOpsResponse!(pending[0], '{"error":"网络请求队列已满"}');
+  await assert.rejects(failed, /网络请求队列已满/);
+  const malformed = net.request({ url: "https://invalid.example" });
+  bridgeWindow.__lanOpsResponse!(pending[1], "not-json");
+  await assert.rejects(malformed, /非法响应/);
+});
+
+test("Android HTTP 桥回调丢失时超时，忽略迟到回调并允许后续请求", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending: string[] = [];
+  const { net, bridgeWindow } = bootAndroidStorage(undefined, undefined, undefined, {
+    requestAsync(id: string) { pending.push(id); },
+  });
+  const failed = net.request({ url: "https://timeout.example", timeoutMs: 1000 });
+  const rejection = assert.rejects(failed, /请求超时/);
+  t.mock.timers.tick(7000);
+  await rejection;
+  bridgeWindow.__lanOpsResponse!(pending[0], '{"status":200,"body":"late"}');
+  const next = net.request({ url: "https://next.example" });
+  bridgeWindow.__lanOpsResponse!(pending[1], '{"status":200,"body":"next"}');
+  assert.equal((await next).body, "next");
+});
 
 test("Android 站点 Token 加密写入 localStorage，重启后可读取并清除", async () => {
   const web = createStorage();

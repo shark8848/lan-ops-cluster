@@ -28,6 +28,10 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -41,7 +45,7 @@ import javax.net.ssl.X509TrustManager;
 
 /**
  * WebView JS 桥：
- * - request / startStream / cancelStream：原生执行 HTTP(S)，绕过 WebView CORS 与自签证书限制；
+ * - requestAsync / startStream / cancelStream：原生执行 HTTP(S)，绕过 WebView CORS 与自签证书限制；
  * - seal / unseal：Android Keystore AES-GCM 加解密本地凭证；
  * - storageGet / storageSet / storageRemove：应用私有目录持久化。
  */
@@ -54,6 +58,10 @@ public class NativeBridge {
     private final WebView webView;
     private final File storeDir;
     private final Object storeLock = new Object();
+    private final ThreadPoolExecutor requests =
+            new ThreadPoolExecutor(
+                    6, 6, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64));
+    private volatile boolean closed;
     private final Map<String, HttpURLConnection> activeStreams =
             Collections.synchronizedMap(new HashMap<>());
     private final Set<String> cancelledStreams =
@@ -265,8 +273,7 @@ public class NativeBridge {
         return out.toString(StandardCharsets.UTF_8.name());
     }
 
-    @JavascriptInterface
-    public String request(
+    private String request(
             String url,
             String method,
             String headersJson,
@@ -307,9 +314,59 @@ public class NativeBridge {
         return result.toString();
     }
 
-    private void dispatchChunk(String id, String chunk) {
+    @JavascriptInterface
+    public void requestAsync(
+            String id,
+            String url,
+            String method,
+            String headersJson,
+            String body,
+            boolean tlsVerify,
+            int timeoutMs) {
+        long deadline =
+                System.nanoTime()
+                        + TimeUnit.MILLISECONDS.toNanos(Math.max(1000L, timeoutMs) * 2 + 5000);
+        try {
+            requests.execute(
+                    () -> {
+                        if (closed) return;
+                        if (System.nanoTime() >= deadline) {
+                            dispatchResponse(id, "{\"error\":\"网络请求排队超时，请稍后重试\"}");
+                            return;
+                        }
+                        dispatchResponse(
+                                id, request(url, method, headersJson, body, tlsVerify, timeoutMs));
+                    });
+        } catch (RejectedExecutionException error) {
+            dispatchResponse(id, "{\"error\":\"网络请求队列已满或应用已关闭，请稍后重试\"}");
+        }
+    }
+
+    private void dispatchResponse(String id, String response) {
+        if (closed) return;
         activity.runOnUiThread(
                 () -> {
+                    if (closed) return;
+                    webView.evaluateJavascript(
+                            "window.__lanOpsResponse&&window.__lanOpsResponse("
+                                    + JSONObject.quote(id)
+                                    + ","
+                                    + JSONObject.quote(response)
+                                    + ")",
+                            null);
+                });
+    }
+
+    public void close() {
+        closed = true;
+        requests.shutdownNow();
+    }
+
+    private void dispatchChunk(String id, String chunk) {
+        if (closed) return;
+        activity.runOnUiThread(
+                () -> {
+                    if (closed) return;
                     WebView current = webView;
                     if (current == null) return;
                     current.evaluateJavascript(
@@ -323,8 +380,10 @@ public class NativeBridge {
     }
 
     private void dispatchEnd(String id, String error) {
+        if (closed) return;
         activity.runOnUiThread(
                 () -> {
+                    if (closed) return;
                     WebView current = webView;
                     if (current == null) return;
                     String errorArg = error == null ? "null" : JSONObject.quote(error);
