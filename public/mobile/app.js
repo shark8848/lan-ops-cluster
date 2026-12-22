@@ -776,6 +776,7 @@ function setTab(tab, { force = false } = {}) {
 }
 
 function renderView() {
+  $("#view").classList.toggle("agent-chat-view", state.view === "agent" && state.agent.tab === "chat");
   updateAppbar();
   if (state.view === "overview") renderOverview();
   else if (state.view === "tasks") renderTasksView();
@@ -2294,7 +2295,8 @@ function renderConfigView() {
     </form>
     ${
       LOCAL_MODE
-        ? `<div class="notice info" style="margin-top:12px">本机模式：无需登录或导入服务器 Token；每个站点的 admin token 独立填写并加密保存在本应用内。</div>`
+        ? `<div class="notice info" style="margin-top:12px">本机模式：每个站点的 admin token 独立填写并加密保存。</div>
+           <button class="btn secondary block" style="margin-top:12px" type="button" data-action="config-import">导入站点 / 模型配置</button>`
         : `<div class="row" style="gap:8px;margin-top:12px">
             <button class="btn secondary grow" type="button" data-action="import-local" data-overwrite="0">导入本机 Token</button>
             <button class="btn secondary grow" type="button" data-action="import-local" data-overwrite="1">覆盖导入</button>
@@ -2312,6 +2314,64 @@ function renderConfigView() {
         : "Token 仅以 AES-256-GCM 密文保存在服务端本地，任何接口都不会回显明文。5 个预设节点可停用不可删除。"
     }</p>
   `;
+}
+
+function openConfigImport() {
+  openSheet({
+    title: "导入配置（JSON）",
+    kind: "config-import",
+    bodyHtml: `<p>按站点 ID 合并，未提供字段和凭证保持不变。新节点需 endpoint、workspace 和 token。模型配置位于 deepAgent.model。</p>
+      <p class="notice warn">仅导入可信文件；文件可能包含明文 Token / API Key，导入后会加密保存，请妥善保管并删除不再需要的副本。</p>
+      <div class="field"><label for="configImportFile">选择 JSON 文件（最多 1MB）</label>
+      <input id="configImportFile" type="file" accept=".json,application/json" /></div>
+      <div class="field"><label for="configImportText">或粘贴 JSON</label>
+      <textarea id="configImportText" class="textarea mono" spellcheck="false" maxlength="1048576" placeholder='{"version":1,"cluster":{"sites":[{"id":"31","enabled":true}]},"deepAgent":{"maxTurns":10000,"model":{"model":"模型名","baseUrl":"https://模型地址/v1"}}}'></textarea></div>
+      <div id="configImportError" class="notice error" hidden></div>`,
+    actionsHtml: `<button class="btn primary" type="button" data-action="config-import-apply">验证并合并配置</button>`,
+  });
+}
+
+async function readConfigImportFile(file) {
+  const error = $("#configImportError");
+  try {
+    if (!file) return;
+    if (file.size > 1048576) throw new Error("文件不能超过 1MB");
+    const text = await file.text();
+    const target = $("#configImportText");
+    if (target) target.value = text;
+    if (error) error.hidden = true;
+  } catch (failure) {
+    if (error) {
+      error.hidden = false;
+      error.textContent = `读取失败：${failure.message}`;
+    }
+  }
+}
+
+async function applyConfigImport(button) {
+  const error = $("#configImportError");
+  button.disabled = true;
+  try {
+    const text = $("#configImportText")?.value || "";
+    if (new TextEncoder().encode(text).length > 1048576) throw new Error("内容不能超过 1MB");
+    let body;
+    try { body = JSON.parse(text); } catch { throw new Error("不是有效的 JSON"); }
+    const data = await api("/api/config/import", { method: "POST", body });
+    applySnapshot(data.snapshot);
+    state.agent.config = data.config;
+    state.agent.loaded = true;
+    $("#configImportText").value = "";
+    closeSheet(false);
+    renderView();
+    showToast("站点和模型配置已合并，未提供的字段保持不变", "success");
+  } catch (failure) {
+    if (error) {
+      error.hidden = false;
+      error.textContent = `导入失败：${failure.message}`;
+    }
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function saveSettingsForm() {
@@ -2518,6 +2578,7 @@ async function ensureAgentConfig() {
 }
 
 function renderAgentView() {
+  $("#view").classList.toggle("agent-chat-view", state.agent.tab === "chat");
   const tabs = [
     ["chat", "对话"],
     ["config", "配置"],
@@ -2564,6 +2625,7 @@ function agentChatHtml() {
     <div class="chat-shell">
       <div class="chat-toolbar">
         <button class="btn sm secondary" type="button" data-action="agent-new-chat">新对话</button>
+        ${LOCAL_MODE ? `<button class="btn sm secondary" type="button" data-action="agent-memory">记忆</button>` : ""}
         <select id="agentChatWorkMode" class="select" title="本轮工作模式">
           <option value="" ${state.agent.chat.workMode === "" ? "selected" : ""}>跟随配置</option>
           <option value="auto" ${state.agent.chat.workMode === "auto" ? "selected" : ""}>auto</option>
@@ -2581,8 +2643,9 @@ function agentChatHtml() {
                 : "DeepAgent 尚未配置服务地址或未启用。"
             }<button class="btn sm soft" type="button" data-action="agent-subtab" data-tab="config" style="margin-left:6px">去配置</button></div>`
           : `<div class="composer">
-              <textarea id="agentInput" rows="1" placeholder="询问站点状态、任务、文件，或让 Agent 调用 MCP 工具…"></textarea>
+              <textarea id="agentInput" rows="1" maxlength="16000" aria-label="对话消息" placeholder="输入消息">${esc(state.agent.chat.draft || "")}</textarea>
               <button class="btn primary" id="agentSend" type="button" data-action="agent-send" ${state.agent.chat.streaming ? "disabled" : ""}>${state.agent.chat.streaming ? "…" : "发送"}</button>
+              <button class="btn danger-soft" id="agentStop" type="button" data-action="agent-stop" ${state.agent.chat.streaming ? "" : "hidden"}>停止</button>
             </div>`
       }
     </div>
@@ -2688,6 +2751,8 @@ function renderChatMessages() {
     send.disabled = state.agent.chat.streaming;
     send.textContent = state.agent.chat.streaming ? "…" : "发送";
   }
+  const stop = $("#agentStop");
+  if (stop) stop.hidden = !state.agent.chat.streaming;
   scrollChatToBottom();
 }
 
@@ -2726,6 +2791,14 @@ function touchAssistantBubble(msgId) {
 function handleAgentFrame(frame, msg) {
   if (!frame || typeof frame !== "object") return;
   const type = frame.type;
+  if (type === "session") {
+    if (frame.threadId) state.agent.chat.threadId = frame.threadId;
+    return;
+  }
+  if (type === "memory") {
+    if (frame.status === "compressing") showToast("正在压缩会话记忆…");
+    return;
+  }
   if (type === "token") {
     msg.text += String(frame.content ?? "");
     scheduleChatText(msg.id);
@@ -2738,6 +2811,7 @@ function handleAgentFrame(frame, msg) {
       output: "",
       running: true,
     });
+    if (msg.tools.length > 1000) msg.tools.shift();
     renderChatMessages();
     return;
   }
@@ -2855,6 +2929,8 @@ async function sendAgentMessage() {
     return;
   }
   input.value = "";
+  input.style.height = "auto";
+  state.agent.chat.draft = "";
   state.agent.chat.messages.push({
     id: state.agent.chat.nextId++,
     role: "user",
@@ -2872,6 +2948,7 @@ async function sendAgentMessage() {
     error: null,
   };
   state.agent.chat.messages.push(assistant);
+  state.agent.chat.messages = state.agent.chat.messages.slice(-1000);
   state.agent.chat.pendingApproval = null;
   renderChatMessages();
   await streamAgent(
@@ -3047,6 +3124,12 @@ function agentConfigHtml() {
 
       <div class="card pad" style="margin-top:12px">
         <div class="section-title">模型参数 <span class="muted">${LOCAL_MODE ? "OpenAI 兼容接口 · 本机调用" : "留空保持远端值"}</span></div>
+        ${LOCAL_MODE ? `<div class="field">
+          <label for="agentMaxTurns">每次任务最大自动循环轮次</label>
+          <input id="agentMaxTurns" class="input" type="number" min="1" max="10000" step="1" value="${cfg.maxTurns ?? 10000}" inputmode="numeric" />
+          <span class="hint">默认 10000 轮；每轮调用模型，可能产生费用。审批后继续累计，可随时停止。每会话最多 1000 条近期记录，旧记录自动摘要压缩。</span>
+        </div>
+        <button class="btn secondary" type="button" data-action="config-import">导入站点 / 模型配置</button>` : ""}
         ${remoteHtml}
         <div class="field">
           <label for="agentModel">模型名称</label>
@@ -3145,6 +3228,12 @@ function readAgentConfigForm() {
     }
   }
   const modelApiKey = value("agentModelApiKey");
+  if (LOCAL_MODE) {
+    patch.maxTurns = Number(value("agentMaxTurns"));
+    if (!Number.isInteger(patch.maxTurns) || patch.maxTurns < 1 || patch.maxTurns > 10000) {
+      throw new Error("最大循环轮次必须是 1 ~ 10000 的整数");
+    }
+  }
   if (modelApiKey) patch.model.apiKey = modelApiKey;
 
   const tempRaw = value("agentTemperature");
@@ -3492,6 +3581,7 @@ async function handleAction(action, target) {
     return;
   }
   if (action === "agent-new-chat") {
+    if (state.agent.chat.streaming) return showToast("请先停止当前任务，再开始新对话");
     if (state.agent.chat.abort) state.agent.chat.abort.abort();
     state.agent.chat = {
       threadId: "",
@@ -3502,13 +3592,30 @@ async function handleAction(action, target) {
       pendingApproval: null,
       nextId: state.agent.chat.nextId,
     };
-    renderAgentBody();
+    renderAgentView();
     return;
   }
   if (action === "agent-send") return void sendAgentMessage();
+  if (action === "agent-stop") {
+    state.agent.chat.abort?.abort();
+    return;
+  }
+  if (action === "agent-memory") {
+    if (!state.agent.chat.threadId) return showToast("发送消息后开始保存会话记忆");
+    try {
+      const data = await api(`/api/deepagent/sessions/${encodeURIComponent(state.agent.chat.threadId)}`);
+      const memory = data.memory;
+      openSheet({ title: "本会话记忆", bodyHtml: `<p>近期记录 ${memory?.recentCount || 0} / 1000 · 已压缩 ${memory?.compressedCount || 0} 条</p><pre>${esc(memory?.summary || "尚无压缩摘要")}</pre>` });
+    } catch (error) {
+      showToast(`读取记忆失败：${error.message}`, "error");
+    }
+    return;
+  }
   if (action === "agent-approve") return void respondApproval(true);
   if (action === "agent-reject") return void respondApproval(false);
   if (action === "agent-test") return void agentTestConnection(true);
+  if (action === "config-import") return openConfigImport();
+  if (action === "config-import-apply") return void applyConfigImport(target);
   if (action === "agent-remote") return void agentLoadRemote(true);
   if (action === "agent-sync") return void agentSync(true);
   if (action === "agent-refresh-sessions") return void loadAgentSessions();
@@ -3570,6 +3677,7 @@ document.addEventListener("submit", (event) => {
 
 document.addEventListener("change", (event) => {
   const target = event.target;
+  if (target.id === "configImportFile") return void readConfigImportFile(target.files?.[0]);
   if (target.id === "siteToolSelect" && state.site) {
     const site = siteById(state.site.siteId);
     if (!site) return;
@@ -3603,6 +3711,7 @@ document.addEventListener("input", (event) => {
     return;
   }
   if (target.id === "agentInput") {
+    state.agent.chat.draft = target.value;
     target.style.height = "auto";
     target.style.height = `${Math.min(120, target.scrollHeight)}px`;
   }

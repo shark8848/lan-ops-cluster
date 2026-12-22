@@ -231,7 +231,7 @@
           if (opts.signal.aborted) abortHandler();
           else opts.signal.addEventListener("abort", abortHandler, { once: true });
         }
-        window.LanOpsNative.startStream(
+        if (!ended) window.LanOpsNative.startStream(
           id,
           String(opts.url),
           String(opts.method || "POST"),
@@ -254,6 +254,7 @@
             }
             if (endError) throw new Error(endError);
           } finally {
+            if (!ended) window.LanOpsNative.cancelStream(id);
             streams.delete(id);
             opts.signal?.removeEventListener?.("abort", abortHandler);
           }

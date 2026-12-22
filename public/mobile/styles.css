@@ -390,7 +390,7 @@ pre {
 .input,
 .select,
 .textarea,
-.field input,
+.field input:not([type="checkbox"]):not([type="radio"]),
 .field select,
 .field textarea {
   width: 100%;
@@ -537,6 +537,7 @@ pre {
 
 .view {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   padding: 14px 12px calc(var(--tabbar-h) + var(--safe-bottom) + 24px);
@@ -799,11 +800,23 @@ pre {
   user-select: none;
 }
 
-.check-row input[type="checkbox"] {
-  width: 19px;
-  height: 19px;
+.check-row input[type="checkbox"],
+.check-card input[type="checkbox"] {
+  appearance: auto;
+  -webkit-appearance: checkbox;
+  width: 20px;
+  height: 20px;
+  min-height: 20px;
+  margin: 0;
+  padding: 0;
   accent-color: var(--primary);
   flex: none;
+}
+
+.check-row:focus-within,
+.check-card:focus-within {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
 }
 
 .check-grid {
@@ -1311,10 +1324,29 @@ pre {
 }
 
 /* ---------- deepagent chat ---------- */
+.view.agent-chat-view {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: 0;
+}
+
+.agent-chat-view > .seg-tabs {
+  flex: none;
+}
+
+.agent-chat-view #agentBody {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
 .chat-shell {
   display: flex;
   flex-direction: column;
-  min-height: calc(100dvh - var(--tabbar-h) - 150px);
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
 }
 
 .chat-toolbar {
@@ -1322,6 +1354,8 @@ pre {
   align-items: center;
   gap: 6px;
   margin-bottom: 10px;
+  flex: none;
+  flex-wrap: wrap;
 }
 
 .chat-toolbar .select {
@@ -1338,6 +1372,9 @@ pre {
 
 .chat-messages {
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1456,8 +1493,7 @@ pre {
 }
 
 .composer {
-  position: sticky;
-  bottom: 0;
+  flex: none;
   display: flex;
   align-items: flex-end;
   gap: 8px;
@@ -1471,6 +1507,7 @@ pre {
 
 .composer textarea {
   flex: 1;
+  min-width: 0;
   min-height: 44px;
   max-height: 120px;
   padding: 10px 12px;

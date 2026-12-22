@@ -40,6 +40,246 @@ function createCryptoAdapter() {
   };
 }
 
+test("导入按 ID 合并站点和模型，凭证加密，错误输入不产生部分修改", async () => {
+  const storage = createStorage();
+  const backend = backendFactory.create({ storage, crypto: createCryptoAdapter(), net: createNetAdapter() });
+  const imported = await call(backend, "POST", "/api/config/import", {
+    version: 1,
+    cluster: { settings: { monitorIntervalMs: 60000 }, sites: [
+      { id: "31", token: "import-site-secret", enabled: false },
+      { id: "imported", name: "Imported node", endpoint: "https://example.test/mcp",
+        workspace: "/work", timeoutMs: 5000, token: "new-site-secret", tlsVerify: true, enabled: false },
+    ] },
+    deepAgent: { maxTurns: 22, workMode: "approval", linkedSiteIds: ["imported"],
+      model: { model: "test", baseUrl: "https://model.test/v1", apiKey: "model-import-secret",
+        temperature: 0.2, maxTokens: 1024, ignoreTls: false, extraBody: { enable_thinking: false } } },
+  });
+  assert.equal(imported.status, 200);
+  assert.equal(imported.body.data.config.maxTurns, 22);
+  assert.equal(imported.body.data.config.model.hasApiKey, true);
+  const node = imported.body.data.snapshot.sites.find((site: { id: string }) => site.id === "imported");
+  assert.equal(node.workspace, "/work");
+  assert.equal(node.tlsVerify, true);
+  assert.equal(node.timeoutMs, 5000);
+  assert.equal(imported.body.data.snapshot.settings.monitorIntervalMs, 60000);
+  assert.equal(JSON.stringify([...storage.map]).includes("import-secret"), false);
+  assert.equal(JSON.stringify([...storage.map]).includes("site-secret"), false);
+
+  const merged = await call(backend, "POST", "/api/config/import", {
+    version: 1, cluster: { sites: [{ id: "31", name: "Updated" }] },
+    deepAgent: { model: { temperature: 0.5 } },
+  });
+  assert.equal(merged.status, 200);
+  assert.equal(merged.body.data.snapshot.sites.find((site: { id: string }) => site.id === "31").hasToken, true);
+  assert.equal(merged.body.data.config.model.hasApiKey, true);
+  assert.equal(merged.body.data.config.model.model, "test");
+  const before = new Map(storage.map);
+  for (const body of [
+    { version: 1, cluster: { sites: [{ id: "31", name: "Must not save" }] }, deepAgent: { maxTurns: 0 } },
+    { version: 1, cluster: { sites: [{ id: "31" }, { id: "31" }] } },
+    { version: 1, deepAgent: { model: { apiKeyEncrypted: "foreign-cipher" } } },
+    { version: 1, deepAgent: { linkedSiteIds: ["unknown"] } },
+    { version: 1, cluster: { sites: [{ id: "no-token", endpoint: "https://example.test", workspace: "/" }] } },
+  ]) {
+    const invalid = await call(backend, "POST", "/api/config/import", body);
+    assert.equal(invalid.status, 400);
+    assert.deepEqual(storage.map, before);
+  }
+  let failOnce = true;
+  const write = storage.setItem;
+  storage.setItem = (key, value) => {
+    if (key === "lanops.deepagent.v1" && failOnce) {
+      failOnce = false;
+      throw new Error("disk full");
+    }
+    write(key, value);
+  };
+  const failed = await call(backend, "POST", "/api/config/import", {
+    version: 1, cluster: { sites: [{ id: "31", name: "Must roll back" }] },
+    deepAgent: { maxTurns: 30 },
+  });
+  assert.equal(failed.status, 500);
+  assert.deepEqual(storage.map, before);
+  const restored = await call(backend, "GET", "/api/deepagent");
+  assert.equal(restored.body.data.config.maxTurns, 22);
+});
+
+function createMemoryAgent(options: { toolTurns?: number; summaryFailure?: boolean } = {}) {
+  const storage = createStorage();
+  let turns = 0;
+  let summaries = 0;
+  let lastMessages: Array<{ role: string; content: string; tool_call_id?: string; tool_calls?: Array<{ id: string }> }> = [];
+  const backend = backendFactory.create({
+    storage,
+    crypto: createCryptoAdapter(),
+    net: {
+      async request(opts: { body: string }) {
+        const request = JSON.parse(opts.body);
+        const summarizing = request.messages[0].content.startsWith("你是会话记忆压缩器");
+        if (summarizing) summaries++;
+        else { turns++; lastMessages = request.messages; }
+        if (summarizing && options.summaryFailure) return { status: 503, body: "summary unavailable" };
+        const message = !summarizing && turns <= (options.toolTurns || 0)
+          ? { content: "", tool_calls: [{ id: `c${turns}`, type: "function",
+            function: { name: "unknown_tool", arguments: "{}" } }] }
+          : { content: summarizing ? "用户目标：保留测试目标；已完成旧任务。" : "answer" };
+        return { status: 200, body: JSON.stringify({ choices: [{ message }] }) };
+      },
+    },
+  });
+  return { storage, backend, stats: () => ({ turns, summaries, lastMessages }) };
+}
+
+test("默认任务精确停止在 10000 轮，自动压缩且持久化记忆不超过 1000 条", async () => {
+  const agent = createMemoryAgent({ toolTurns: 10001 });
+  const saved = await call(agent.backend, "PUT", "/api/deepagent", {
+    model: { model: "test", baseUrl: "https://model.test/v1" },
+  });
+  assert.equal(saved.body.data.config.maxTurns, 10000);
+  const frames = parseFrames(await collectStream(agent.backend, "POST", "/api/deepagent/chat", {
+    message: "测试目标", threadId: "limit",
+  }));
+  assert.equal(agent.stats().turns, 10000);
+  assert.ok(agent.stats().summaries > 0);
+  assert.equal(frames.at(-1)?.errCode, "DEEPAGENT_LOOP");
+  const session = JSON.parse(agent.storage.getItem("lanops.sessions.v1")!).limit;
+  assert.ok(session.llm.length <= 1000);
+  assert.ok(session.messages.length <= 1000);
+  assert.ok(session.memory.summary.length <= 8000);
+  assert.ok(session.memory.compressedCount > 1000);
+});
+
+test("可调轮次超过旧版 10 轮，非法参数拒绝，会话记忆隔离并可重载", async () => {
+  const agent = createMemoryAgent({ toolTurns: 11 });
+  await call(agent.backend, "PUT", "/api/deepagent", {
+    maxTurns: 12, model: { model: "test", baseUrl: "https://model.test/v1" },
+  });
+  for (const maxTurns of [0, 10001, 1.5, "10"]) {
+    assert.equal((await call(agent.backend, "PUT", "/api/deepagent", { maxTurns })).status, 400);
+  }
+  const frames = parseFrames(await collectStream(agent.backend, "POST", "/api/deepagent/chat", {
+    message: "test", threadId: "twelve",
+  }));
+  assert.equal(agent.stats().turns, 12);
+  assert.equal(frames.at(-1)?.type, "done");
+  await collectStream(agent.backend, "POST", "/api/deepagent/chat", { message: "isolated", threadId: "other" });
+  assert.equal(agent.stats().lastMessages.some((message) => message.content === "test"), false);
+  const reloaded = backendFactory.create({ storage: agent.storage, crypto: createCryptoAdapter(), net: createNetAdapter() });
+  const session = await call(reloaded, "GET", "/api/deepagent/sessions/twelve");
+  assert.ok(session.body.data.messages.some((message: { content: string }) => message.content === "test"));
+  assert.equal((await call(reloaded, "GET", "/api/deepagent")).body.data.config.maxTurns, 12);
+});
+
+test("旧会话超过 1000 条自动摘要和滚动清理，失败时不删除原记录", async () => {
+  for (const summaryFailure of [false, true]) {
+    const agent = createMemoryAgent({ summaryFailure });
+    const records = Array.from({ length: 1000 }, (_, i) => ({
+      role: i % 2 ? "assistant" : "user", content: `历史目标 ${i}`,
+    }));
+    // 通过原存储重启，覆盖升级后的旧会话处理。
+    agent.storage.setItem("lanops.sessions.v1", JSON.stringify({
+      history: { threadId: "history", updatedAt: "2026-01-01", llm: records, messages: records, pending: null },
+    }));
+    const net = {
+      async request(opts: { body: string }) {
+        const payload = JSON.parse(opts.body);
+        const summary = payload.messages[0].content.startsWith("你是会话记忆压缩器");
+        if (summaryFailure && summary) return { status: 503, body: "unavailable" };
+        if (!summary) {
+          assert.ok(payload.messages.some((item: { content: string }) => item.content.includes("测试摘要")));
+          assert.notEqual(payload.messages.find((item: { role: string }) => item.role !== "system")?.role, "tool");
+        }
+        return { status: 200, body: JSON.stringify({ choices: [{ message: { content: summary ? "测试摘要" : "回答" } }] }) };
+      },
+    };
+    const backend = backendFactory.create({ storage: agent.storage, crypto: createCryptoAdapter(), net });
+    await call(backend, "PUT", "/api/deepagent", { model: { model: "test", baseUrl: "https://model.test/v1" } });
+    const frames = parseFrames(await collectStream(backend, "POST", "/api/deepagent/chat", {
+      threadId: "history", message: "继续",
+    }));
+    const session = JSON.parse(agent.storage.getItem("lanops.sessions.v1")!).history;
+    if (summaryFailure) {
+      assert.equal(frames.at(-1)?.type, "error");
+      assert.deepEqual(session.llm, records);
+    } else {
+      assert.equal(frames.at(-1)?.type, "done");
+      assert.equal(session.messages.length, 1000);
+      assert.ok(session.llm.length < 80);
+      assert.ok(session.memory.compressedCount >= 980);
+      assert.equal(session.memory.summary, "测试摘要");
+    }
+  }
+});
+
+test("审批重启后继续累计轮次，待审批期间不能追加消息", async () => {
+  const storage = createStorage();
+  let requests = 0;
+  const net = {
+    async request() {
+      requests++;
+      return { status: 200, body: JSON.stringify({ choices: [{ message: {
+        content: "", tool_calls: [{ id: `c${requests}`, type: "function",
+          function: { name: "lanops_31", arguments: '{"tool":"system_status"}' } }],
+      } }] }) };
+    },
+  };
+  let backend = backendFactory.create({ storage, crypto: createCryptoAdapter(), net });
+  await call(backend, "PUT", "/api/deepagent", {
+    maxTurns: 2, workMode: "approval", linkedSiteIds: ["31"],
+    model: { model: "test", baseUrl: "https://model.test/v1" },
+  });
+  const first = parseFrames(await collectStream(backend, "POST", "/api/deepagent/chat", {
+    message: "test", threadId: "approval-limit",
+  }));
+  assert.equal(first.at(-1)?.type, "tool_approval");
+  const blocked = parseFrames(await collectStream(backend, "POST", "/api/deepagent/chat", {
+    message: "must not discard approval", threadId: "approval-limit",
+  }));
+  assert.equal(blocked.at(-1)?.errCode, "DEEPAGENT_PENDING");
+  backend = backendFactory.create({ storage, crypto: createCryptoAdapter(), net });
+  const second = parseFrames(await collectStream(backend, "POST", "/api/deepagent/approve", {
+    threadId: "approval-limit", approve: false,
+  }));
+  assert.equal(second.at(-1)?.type, "tool_approval");
+  const final = parseFrames(await collectStream(backend, "POST", "/api/deepagent/approve", {
+    threadId: "approval-limit", approve: false,
+  }));
+  assert.equal(requests, 2);
+  assert.equal(final.at(-1)?.errCode, "DEEPAGENT_LOOP");
+});
+
+test("停止任务后不继续执行工具，同会话并发请求被拒绝", async () => {
+  const storage = createStorage();
+  let finish!: (value: { status: number; body: string }) => void;
+  let started!: () => void;
+  const ready = new Promise<void>((resolve) => { started = resolve; });
+  const backend = backendFactory.create({
+    storage, crypto: createCryptoAdapter(),
+    net: { request: () => { started(); return new Promise((resolve) => { finish = resolve; }); } },
+  });
+  await call(backend, "PUT", "/api/deepagent", {
+    model: { model: "test", baseUrl: "https://model.test/v1" },
+  });
+  const controller = new AbortController();
+  const running = collectStream(backend, "POST", "/api/deepagent/chat", {
+    message: "test", threadId: "busy",
+  }, controller.signal);
+  await ready;
+  const concurrent = parseFrames(await collectStream(backend, "POST", "/api/deepagent/chat", {
+    message: "other", threadId: "busy",
+  }));
+  assert.equal(concurrent.at(-1)?.errCode, "SESSION_BUSY");
+  assert.equal((await call(backend, "DELETE", "/api/deepagent/sessions/busy")).status, 409);
+  controller.abort();
+  finish({ status: 200, body: JSON.stringify({ choices: [{ message: {
+    content: "", tool_calls: [{ id: "late", type: "function",
+      function: { name: "unknown", arguments: "{}" } }],
+  } }] }) });
+  const frames = parseFrames(await running);
+  assert.equal(frames.some((frame) => frame.type === "tool_start"), false);
+  assert.equal((await call(backend, "DELETE", "/api/deepagent/sessions/busy")).status, 200);
+});
+
 function bootAndroidStorage(
   webStorage = createStorage(),
   nativeStorage = createStorage(),

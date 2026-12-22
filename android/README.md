@@ -72,3 +72,62 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
    `approval` 模式下写工具调用会先弹出审批卡片。会话保存在本机，可在 **Agent → 会话** 回看/删除。
 
 > 手机必须能访问各 MCP 站点与所配置的模型端点；不再需要任何 cluster / deep-agent 中间服务。
+
+## 对话、轮次与记忆
+
+- 输入栏位于对话区底部，消息区独立滚动；“输入消息”仅为 placeholder，输入后消失，不会发送给模型。
+- **Agent → 配置 → 每次任务最大自动循环轮次**：1～10000，默认 10000。这里的轮次指任务的模型/工具循环，
+  不是聊天历史数量；人工审批后继续累计原任务的轮次。10000 轮可能产生较高模型费用，请按需调低。
+- “停止”中止后续循环；已提交的远端命令不保证取消，重新执行前应先核实结果。
+- 每个会话独立持久化记忆，最多保留 1000 条近期聊天记录。模型上下文超过 80 条或约 48000 字符时提前压缩，
+  保留约 20 条最新记录（完整保留工具调用组），旧记录用当前模型合并为最多 8000 字符的滚动摘要。
+  摘要会随下一轮请求提供给模型，可通过对话页“记忆”查看；摘要调用不占任务循环轮次，但会产生模型费用。
+- 摘要是有损压缩，不保证保留所有细节；失败、截断或取消时不删除待压缩原记录并报告错误，不静默丢弃记忆。
+  不同会话的记忆不共享；删除会话会同时删除其记忆。沿用最多 50 个最近会话的清理策略，运行中和待审批会话除外。
+
+## 导入站点和模型配置
+
+在 **更多 → 集群配置** 或 **Agent → 配置** 点击“导入站点 / 模型配置”，选择 JSON 文件或粘贴 JSON，
+点击“验证并合并配置”。文件最多 1MB，一次最多 100 个站点。只在 APK / 浏览器本机模式提供此功能。
+Android 使用系统文件选择器，不需要全盘存储权限；没有文件选择器时可以直接粘贴。
+
+```json
+{
+  "version": 1,
+  "cluster": {
+    "settings": { "monitorIntervalMs": 30000, "statusTimeoutMs": 8000 },
+    "sites": [
+      {
+        "id": "31",
+        "name": "节点 31",
+        "endpoint": "https://your-node.example/mcp",
+        "workspace": "/workspace",
+        "timeoutMs": 120000,
+        "enabled": true,
+        "tlsVerify": true
+      }
+    ]
+  },
+  "deepAgent": {
+    "enabled": true,
+    "workMode": "approval",
+    "maxTurns": 10000,
+    "linkedSiteIds": ["31"],
+    "model": {
+      "model": "your-model",
+      "baseUrl": "https://your-model.example/v1",
+      "temperature": 0.7,
+      "maxTokens": 2048,
+      "ignoreTls": false,
+      "extraBody": {}
+    }
+  }
+}
+```
+
+`cluster` 和 `deepAgent` 可以只提供其中一个；按站点 ID 合并，未提供的字段、Token 和 API Key 保持不变。
+新增节点必须提供 `id`、`endpoint`、`workspace`、`token`；已有节点可用 `token` 更新凭证，
+模型可用 `apiKey` 更新凭证。凭证在导入时重新加密，不接受其他设备的密文字段。
+仅显式提供 `clearToken: true` 或模型的 `clearApiKey: true` 才会清除旧凭证。
+所有字段验证通过后才保存；导入不自动测试连接或执行工具，保存失败会尝试恢复旧配置并显示错误。
+请勿导入不可信配置；含明文凭证的 JSON 不要提交仓库，导入后妥善保管或删除。
